@@ -1,6 +1,9 @@
 
 import os
 import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, HTTPException
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -10,18 +13,18 @@ from telegram.ext import (
     filters,
 )
 
-TOKEN = os.getenv("BOT_TOKEN")
-GRUPO_ID = os.getenv("GRUPO_ID")
+TOKEN = os.environ["BOT_TOKEN"]
+WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+bot_app = Application.builder().token(TOKEN).build()
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Bem-vindo ao Bot do Ícarus!\n\n"
-        "Jogos disponíveis:\n"
         "/vd - Verdade ou Desafio\n"
         "/adivinha - Adivinhe as 10 Palavras\n"
         "/emoji - Adivinhe pelos Emojis\n"
@@ -30,73 +33,108 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/ajuda - Como jogar"
     )
 
+
 async def ajuda(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await start(update, context)
 
-async def anonimo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["aguardando_anonimo"] = True
-    await update.message.reply_text(
-        "Correio Anônimo!\n\n"
-        "Pode mandar seu recado. Ele será enviado automaticamente ao grupo."
-    )
 
-async def receber_mensagem(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def anonimo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        await update.message.reply_text(
+            "Para enviar um recado anônimo, fale comigo no privado!"
+        )
+        return
+
+    context.user_data["aguardando_anonimo"] = True
+    await update.message.reply_text("Pode mandar seu recado!")
+
+
+async def receber_mensagem(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if not update.message or not update.message.text:
+        return
+
     if context.user_data.get("aguardando_anonimo"):
         if update.effective_chat.type != "private":
             return
 
-        if not GRUPO_ID:
+        grupo_id = os.getenv("GRUPO_ID")
+        if not grupo_id:
             await update.message.reply_text(
-                "O correio anônimo ainda está sendo configurado."
+                "O correio ainda está sendo configurado."
             )
             return
 
         await context.bot.send_message(
-            chat_id=GRUPO_ID,
+            chat_id=grupo_id,
             text="📨 CORREIO ANÔNIMO\n\n" + update.message.text
         )
-
         context.user_data["aguardando_anonimo"] = False
-        await update.message.reply_text("Seu recado foi enviado ao grupo!")
+        await update.message.reply_text("Seu recado foi enviado!")
+
 
 async def vd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Verdade ou Desafio!\nEssa parte será configurada em seguida."
-    )
+    await update.message.reply_text("Verdade ou Desafio será configurado aqui!")
+
 
 async def adivinha(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Adivinhe as 10 Palavras!\nEssa parte será configurada em seguida."
-    )
+    await update.message.reply_text("Adivinhe as 10 Palavras será configurado aqui!")
+
 
 async def emoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Adivinhe pelos Emojis!\nEssa parte será configurada em seguida."
-    )
+    await update.message.reply_text("Adivinhe pelos Emojis será configurado aqui!")
+
 
 async def gartic(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Gartic!\nEssa parte será configurada em seguida."
+    await update.message.reply_text("O Gartic será configurado aqui!")
+
+
+bot_app.add_handler(CommandHandler("start", start))
+bot_app.add_handler(CommandHandler("ajuda", ajuda))
+bot_app.add_handler(CommandHandler("anonimo", anonimo))
+bot_app.add_handler(CommandHandler("vd", vd))
+bot_app.add_handler(CommandHandler("adivinha", adivinha))
+bot_app.add_handler(CommandHandler("emoji", emoji))
+bot_app.add_handler(CommandHandler("gartic", gartic))
+bot_app.add_handler(
+    MessageHandler(filters.TEXT & ~filters.COMMAND, receber_mensagem)
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await bot_app.initialize()
+    await bot_app.start()
+
+    url = os.environ["RENDER_EXTERNAL_URL"]
+    await bot_app.bot.set_webhook(
+        url=f"{url}/telegram/{WEBHOOK_SECRET}",
+        secret_token=WEBHOOK_SECRET,
     )
 
-def main():
-    if not TOKEN:
-        raise RuntimeError("Configure BOT_TOKEN no Render.")
+    yield
 
-    app = Application.builder().token(TOKEN).build()
+    await bot_app.bot.delete_webhook()
+    await bot_app.stop()
+    await bot_app.shutdown()
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("ajuda", ajuda))
-    app.add_handler(CommandHandler("anonimo", anonimo))
-    app.add_handler(CommandHandler("vd", vd))
-    app.add_handler(CommandHandler("adivinha", adivinha))
-    app.add_handler(CommandHandler("emoji", emoji))
-    app.add_handler(CommandHandler("gartic", gartic))
-    app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, receber_mensagem)
-    )
 
-    app.run_polling()
+app = FastAPI(lifespan=lifespan)
 
-if __name__ == "__main__":
-    main()
+
+@app.get("/")
+async def home():
+    return {"status": "Bot do Icarus online"}
+
+
+@app.post("/telegram/{secret}")
+async def telegram_webhook(secret: str, request: Request):
+    if secret != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Acesso negado")
+
+    data = await request.json()
+    update = Update.de_json(data, bot_app.bot)
+    await bot_app.process_update(update)
+    return {"ok": True}
